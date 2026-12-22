@@ -23,12 +23,56 @@ export interface ParseRequest {
 
 export type WorkerRequest = ParseRequest;
 
+/** Normalized bounding box [x0, y0, x1, y1] in [0, 1] top-left page coordinates. */
+export type NormalizedBBox = [number, number, number, number];
+
+export interface PageGraphSpan {
+	index: number;
+	text: string;
+	bbox: NormalizedBBox;
+	confidence?: number;
+	fontSize?: number;
+	fontWeight?: number;
+}
+
+export interface PageGraphCell {
+	text: string;
+	bbox?: NormalizedBBox;
+	colspan?: number;
+	rowspan?: number;
+	spanIndices: number[];
+}
+
+export interface PageGraphBlock {
+	kind: string;
+	text?: string;
+	level?: number;
+	bold: boolean;
+	italic: boolean;
+	lines?: string[];
+	header?: PageGraphCell[];
+	rows?: PageGraphCell[][];
+	headerRows?: number;
+	bbox?: NormalizedBBox;
+	spanIndices: number[];
+}
+
+export interface PageGraphPage {
+	page: number;
+	label?: string;
+	width: number;
+	height: number;
+	spans: PageGraphSpan[];
+	blocks: PageGraphBlock[];
+}
+
 export interface PageSummary {
 	page: number;
 	label?: string;
 	width: number;
 	height: number;
 	items: number;
+	blocks: number;
 	chars: number;
 }
 
@@ -45,6 +89,8 @@ export interface ParseSummary {
 	/** Sanitized, JSON-safe view of the parse result (no raster/binary payloads). */
 	json: string;
 	pagesDetail: PageSummary[];
+	/** Geometry-preserving reading-order graph for downstream extraction and verification. */
+	pageGraph: PageGraphPage[];
 }
 
 export type WorkerEvent =

@@ -18,10 +18,38 @@ use typst::{Library, World};
 use typst_pdf::PdfOptions;
 
 const INVOICE_TEMPLATE: &str = include_str!("../templates/invoice.typ");
+const GST_INDIA_TEMPLATE: &str = include_str!("../templates/gst_india.typ");
+const THERMAL_RECEIPT_TEMPLATE: &str = include_str!("../templates/thermal_receipt.typ");
 const FONT_SORA_REGULAR: &[u8] = include_bytes!("../assets/fonts/Sora-Regular.ttf");
 const FONT_SORA_BOLD: &[u8] = include_bytes!("../assets/fonts/Sora-Bold.ttf");
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const FONT_INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InvoiceTemplate {
+    Classic,
+    #[default]
+    GstIndia,
+    ThermalReceipt,
+}
+
+impl InvoiceTemplate {
+    pub fn from_id(id: Option<&str>) -> Self {
+        match id.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("classic") => Self::Classic,
+            Some("thermal") | Some("thermal_receipt") | Some("receipt") => Self::ThermalReceipt,
+            _ => Self::GstIndia,
+        }
+    }
+
+    fn source_text(self) -> &'static str {
+        match self {
+            Self::Classic => INVOICE_TEMPLATE,
+            Self::GstIndia => GST_INDIA_TEMPLATE,
+            Self::ThermalReceipt => THERMAL_RECEIPT_TEMPLATE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvoiceItem {
@@ -90,13 +118,17 @@ struct InvoiceWorld {
 }
 
 impl InvoiceWorld {
-    fn new(invoice_json: String, assets: HashMap<String, Vec<u8>>) -> Self {
+    fn new(
+        invoice_json: String,
+        assets: HashMap<String, Vec<u8>>,
+        template: InvoiceTemplate,
+    ) -> Self {
         let mut inputs = Dict::new();
         inputs.insert("invoice".into(), Value::Str(invoice_json.into()));
 
         let library = Library::builder().with_inputs(inputs).build();
         let main_id = FileId::new(None, VirtualPath::new("invoice.typ"));
-        let source = Source::new(main_id, INVOICE_TEMPLATE.into());
+        let source = Source::new(main_id, template.source_text().into());
 
         let virtual_files = assets
             .into_iter()
@@ -197,6 +229,7 @@ fn validate_asset_path(path: &str) -> Result<(), String> {
 fn compile_invoice_document(
     invoice: &InvoiceData,
     assets: HashMap<String, Vec<u8>>,
+    template: InvoiceTemplate,
 ) -> Result<PagedDocument, String> {
     validate(invoice)?;
     for path in assets.keys() {
@@ -207,7 +240,7 @@ fn compile_invoice_document(
     invoice.has_qr = invoice.has_qr && assets.contains_key("qr.svg");
 
     let json = serde_json::to_string(&invoice).map_err(|error| error.to_string())?;
-    let world = InvoiceWorld::new(json, assets);
+    let world = InvoiceWorld::new(json, assets, template);
 
     let compiled = typst::compile::<PagedDocument>(&world);
     compiled.output.map_err(|errors| {
@@ -250,13 +283,14 @@ fn compile_invoice_document(
     })
 }
 
-/// Compiles structured invoice data plus optional virtual assets (for example
-/// `qr.svg`) into PDF bytes.
-pub fn build_invoice_pdf(
+/// Compiles structured invoice data plus optional virtual assets using the
+/// selected built-in Typst template into PDF bytes.
+pub fn build_invoice_pdf_with_template(
     invoice: &InvoiceData,
     assets: HashMap<String, Vec<u8>>,
+    template: InvoiceTemplate,
 ) -> Result<Vec<u8>, String> {
-    let document = compile_invoice_document(invoice, assets)?;
+    let document = compile_invoice_document(invoice, assets, template)?;
     typst_pdf::pdf(&document, &PdfOptions::default()).map_err(|errors| {
         errors
             .into_iter()
@@ -266,35 +300,72 @@ pub fn build_invoice_pdf(
     })
 }
 
+/// Compiles structured invoice data plus optional virtual assets (for example
+/// `qr.svg`) into PDF bytes using the classic template.
+pub fn build_invoice_pdf(
+    invoice: &InvoiceData,
+    assets: HashMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    build_invoice_pdf_with_template(invoice, assets, InvoiceTemplate::Classic)
+}
+
+/// Compiles structured invoice data into per-page SVG strings using the
+/// selected built-in Typst template.
+pub fn build_invoice_svg_pages_with_template(
+    invoice: &InvoiceData,
+    assets: HashMap<String, Vec<u8>>,
+    template: InvoiceTemplate,
+) -> Result<Vec<String>, String> {
+    let document = compile_invoice_document(invoice, assets, template)?;
+    Ok(document.pages.iter().map(typst_svg::svg).collect())
+}
+
 /// Compiles structured invoice data into per-page SVG strings for environments
 /// (such as Android WebView) without an inline PDF viewer.
 pub fn build_invoice_svg_pages(
     invoice: &InvoiceData,
     assets: HashMap<String, Vec<u8>>,
 ) -> Result<Vec<String>, String> {
-    let document = compile_invoice_document(invoice, assets)?;
-    Ok(document.pages.iter().map(typst_svg::svg).collect())
+    build_invoice_svg_pages_with_template(invoice, assets, InvoiceTemplate::Classic)
 }
 
 #[cfg(feature = "wasm")]
 mod wasm {
-    use super::{build_invoice_pdf, InvoiceData};
+    use super::{build_invoice_pdf, build_invoice_svg_pages, InvoiceData};
     use std::collections::HashMap;
     use wasm_bindgen::prelude::*;
 
-    /// Browser entry point: `build_invoice_pdf_json(json, qrSvg?) -> Uint8Array`.
+    fn parse_inputs(
+        invoice_json: &str,
+        qr_svg: Option<String>,
+    ) -> Result<(InvoiceData, HashMap<String, Vec<u8>>), JsValue> {
+        let invoice: InvoiceData = serde_json::from_str(invoice_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let mut assets = HashMap::new();
+        if let Some(svg) = qr_svg {
+            assets.insert("qr.svg".to_string(), svg.into_bytes());
+        }
+        Ok((invoice, assets))
+    }
+
+    /// Browser/WASM entry point: `build_invoice_pdf_json(json, qrSvg?) -> Uint8Array`.
     #[wasm_bindgen]
     pub fn build_invoice_pdf_json(
         invoice_json: &str,
         qr_svg: Option<String>,
     ) -> Result<Vec<u8>, JsValue> {
-        let invoice: InvoiceData =
-            serde_json::from_str(invoice_json).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let mut assets = HashMap::new();
-        if let Some(svg) = qr_svg {
-            assets.insert("qr.svg".to_string(), svg.into_bytes());
-        }
+        let (invoice, assets) = parse_inputs(invoice_json, qr_svg)?;
         build_invoice_pdf(&invoice, assets).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Browser/WASM entry point: `build_invoice_svg_pages_json(json, qrSvg?) -> string[]`.
+    #[wasm_bindgen]
+    pub fn build_invoice_svg_pages_json(
+        invoice_json: &str,
+        qr_svg: Option<String>,
+    ) -> Result<Vec<String>, JsValue> {
+        let (invoice, assets) = parse_inputs(invoice_json, qr_svg)?;
+        build_invoice_svg_pages(&invoice, assets).map_err(|error| JsValue::from_str(&error))
     }
 }
 
@@ -377,5 +448,33 @@ mod tests {
         let pages = build_invoice_svg_pages(&sample(), HashMap::new()).expect("compiles svg");
         assert!(!pages.is_empty(), "expected at least one SVG page");
         assert!(pages[0].contains("<svg"), "expected SVG markup");
+    }
+
+    #[test]
+    fn renders_gst_india_and_thermal_receipt_templates() {
+        let mut invoice = sample();
+        invoice.currency_symbol = "₹".into();
+        invoice.seller_tax_id = Some("27AABCU9603R1ZM".into());
+        invoice.buyer_tax_id = Some("29AABCA1234F1Z5".into());
+        invoice.has_qr = true;
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="black"/></svg>"#;
+        let assets = HashMap::from([("qr.svg".to_string(), svg.to_vec())]);
+
+        let gst_pdf = build_invoice_pdf_with_template(
+            &invoice,
+            assets.clone(),
+            InvoiceTemplate::from_id(Some("gst_india")),
+        )
+        .expect("gst_india template compiles");
+        assert!(gst_pdf.starts_with(b"%PDF-"));
+
+        let receipt_pdf = build_invoice_pdf_with_template(
+            &invoice,
+            assets,
+            InvoiceTemplate::from_id(Some("thermal_receipt")),
+        )
+        .expect("thermal_receipt template compiles");
+        assert!(receipt_pdf.starts_with(b"%PDF-"));
     }
 }

@@ -18,12 +18,8 @@
 	} from '@astryx-svelte/core';
 	import { onDestroy } from 'svelte';
 	import QRCode from 'qrcode';
-	import {
-		hasAndroidBridge,
-		isAndroidDevice,
-		saveExportFile,
-		shareExportFile,
-	} from './android-bridge';
+	import { getArtifactCompiler } from '../runtime/compiler';
+	import { getPlatform } from '../runtime/platform';
 	import {
 		emptyItem,
 		invoiceTotals,
@@ -92,8 +88,10 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 
-	const androidMode = isAndroidDevice();
-	const canShare = hasAndroidBridge();
+	const platform = getPlatform();
+	const compiler = getArtifactCompiler();
+	const androidMode = platform.isAndroid;
+	const canShare = platform.canShare;
 	const totals = $derived(invoiceTotals(invoice));
 	const pdfFileName = $derived(
 		`${invoice.invoice_number.replace(/[^A-Za-z0-9._-]+/g, '-') || 'invoice'}.pdf`,
@@ -112,10 +110,6 @@
 
 	onDestroy(revokePreviewUrls);
 
-	function isTauri() {
-		return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-	}
-
 	function updateItem(index: number, patch: Partial<InvoiceData['items'][number]>) {
 		Object.assign(invoice.items[index], patch);
 	}
@@ -133,12 +127,6 @@
 		busy = true;
 		error = null;
 		try {
-			if (!isTauri()) {
-				throw new Error(
-					'PDF generation runs in the Tauri backend. Start the desktop app with `npm run tauri dev` — the browser preview has no Rust runtime.',
-				);
-			}
-
 			let qrSvg: string | null = null;
 			if (invoice.has_qr && qrUri.trim()) {
 				qrSvg = await QRCode.toString(qrUri.trim(), {
@@ -148,28 +136,13 @@
 				});
 			}
 
-			const snapshot = $state.snapshot(invoice);
-			const { invoke } = await import('@tauri-apps/api/core');
-			const [result, svgPages] = await Promise.all([
-				invoke<ArrayBuffer | Uint8Array | number[]>('generate_invoice', {
-					invoice: snapshot,
-					qrSvg,
-				}),
-				androidMode
-					? invoke<string[]>('generate_invoice_preview', {
-							invoice: snapshot,
-							qrSvg,
-						})
-					: Promise.resolve<string[]>([]),
-			]);
+			const compiled = await compiler.compileInvoice({
+				invoice: $state.snapshot(invoice),
+				qrSvg,
+				includeSvgPages: androidMode,
+			});
 
-			const bytes =
-				result instanceof ArrayBuffer
-					? new Uint8Array(result)
-					: ArrayBuffer.isView(result)
-						? new Uint8Array(result.buffer, result.byteOffset, result.byteLength)
-						: new Uint8Array(result);
-
+			const bytes = compiled.pdfBytes;
 			const blob = new Blob(
 				[bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
 				{
@@ -179,7 +152,7 @@
 			revokePreviewUrls();
 			pdfBytes = bytes;
 			pdfUrl = URL.createObjectURL(blob);
-			previewSvgUrls = svgPages.map((svg) =>
+			previewSvgUrls = compiled.svgPages.map((svg) =>
 				URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' })),
 			);
 			savedLocation = null;
@@ -194,7 +167,11 @@
 		if (!pdfBytes) return;
 		error = null;
 		try {
-			const { location } = saveExportFile(pdfFileName, 'application/pdf', pdfBytes);
+			const { location } = platform.saveFile({
+				name: pdfFileName,
+				mimeType: 'application/pdf',
+				data: pdfBytes,
+			});
 			savedLocation = location;
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
@@ -205,7 +182,11 @@
 		if (!pdfBytes) return;
 		error = null;
 		try {
-			shareExportFile(pdfFileName, 'application/pdf', pdfBytes);
+			platform.shareFile({
+				name: pdfFileName,
+				mimeType: 'application/pdf',
+				data: pdfBytes,
+			});
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
 		}

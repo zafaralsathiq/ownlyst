@@ -3,11 +3,17 @@
 import init, {
 	LiteParse,
 	OcriaNano,
+	type LayoutBlock,
+	type LayoutCell,
 	type PageError,
 	type ParsedPage,
 } from '@llamaindex/liteparse-wasm';
 import wasmUrl from '@llamaindex/liteparse-wasm/liteparse_wasm_bg.wasm?url';
 import type {
+	NormalizedBBox,
+	PageGraphBlock,
+	PageGraphCell,
+	PageGraphPage,
 	PageSummary,
 	ParseOptions,
 	ParseSummary,
@@ -88,6 +94,71 @@ function getModels(options: ParseOptions): Promise<OcriaNano> {
 	return pending;
 }
 
+function clamp01(value: number): number {
+	return Math.max(0, Math.min(1, value));
+}
+
+function normalizeBBox(
+	rect: { x: number; y: number; width: number; height: number },
+	pageWidth: number,
+	pageHeight: number,
+): NormalizedBBox {
+	const w = pageWidth > 0 ? pageWidth : 1;
+	const h = pageHeight > 0 ? pageHeight : 1;
+	return [
+		clamp01(rect.x / w),
+		clamp01(rect.y / h),
+		clamp01((rect.x + rect.width) / w),
+		clamp01((rect.y + rect.height) / h),
+	];
+}
+
+function toGraphCell(cell: LayoutCell, width: number, height: number): PageGraphCell {
+	return {
+		text: cell.text,
+		bbox: cell.bbox ? normalizeBBox(cell.bbox, width, height) : undefined,
+		colspan: cell.colspan,
+		rowspan: cell.rowspan,
+		spanIndices: cell.textItemIndices,
+	};
+}
+
+function toGraphBlock(block: LayoutBlock, width: number, height: number): PageGraphBlock {
+	return {
+		kind: block.kind,
+		text: block.text,
+		level: block.level,
+		bold: block.bold,
+		italic: block.italic,
+		lines: block.lines,
+		header: block.header?.map((cell) => toGraphCell(cell, width, height)),
+		rows: block.rows?.map((row) => row.map((cell) => toGraphCell(cell, width, height))),
+		headerRows: block.headerRows,
+		bbox: block.bbox ? normalizeBBox(block.bbox, width, height) : undefined,
+		spanIndices: block.textItemIndices,
+	};
+}
+
+function buildPageGraphPage(page: ParsedPage): PageGraphPage {
+	const width = page.width;
+	const height = page.height;
+	return {
+		page: page.pageNum,
+		label: page.pageLabel,
+		width: Math.round(width),
+		height: Math.round(height),
+		spans: page.textItems.map((item, index) => ({
+			index,
+			text: item.text,
+			bbox: normalizeBBox(item, width, height),
+			confidence: item.confidence,
+			fontSize: item.fontSize,
+			fontWeight: item.fontWeight,
+		})),
+		blocks: (page.blocks ?? []).map((block) => toGraphBlock(block, width, height)),
+	};
+}
+
 function summarizePage(page: ParsedPage): PageSummary {
 	return {
 		page: page.pageNum,
@@ -95,6 +166,7 @@ function summarizePage(page: ParsedPage): PageSummary {
 		width: Math.round(page.width),
 		height: Math.round(page.height),
 		items: page.textItems.length,
+		blocks: page.blocks?.length ?? 0,
 		chars: page.text.length,
 	};
 }
@@ -107,6 +179,7 @@ function buildSummary(
 	markdown: string,
 	text: string,
 	pagesDetail: PageSummary[],
+	pageGraph: PageGraphPage[],
 	pageErrors: PageError[],
 ): ParseSummary {
 	return {
@@ -131,6 +204,7 @@ function buildSummary(
 			2,
 		),
 		pagesDetail,
+		pageGraph,
 	};
 }
 
@@ -151,6 +225,7 @@ async function handleParse(request: WorkerRequest) {
 		parser = LiteParse.withOcriaNano(
 			{
 				ocrEnabled: true,
+				extractBlocks: true,
 				outputFormat: 'markdown',
 				dpi: options.dpi,
 				numWorkers: options.numWorkers ?? 2,
@@ -182,6 +257,7 @@ async function handleParse(request: WorkerRequest) {
 			const session = await parser.openBatchSession(inputBytes, batchSize);
 			try {
 				const pagesDetail: PageSummary[] = [];
+				const pageGraph: PageGraphPage[] = [];
 				const pageErrors: PageError[] = [];
 				const markdownParts: string[] = [];
 				const textParts: string[] = [];
@@ -193,6 +269,7 @@ async function handleParse(request: WorkerRequest) {
 					const batchResult = batch.result;
 					for (const page of batchResult.pages) {
 						pagesDetail.push(summarizePage(page));
+						pageGraph.push(buildPageGraphPage(page));
 						const trimmed = page.text.trim();
 						if (trimmed) textParts.push(trimmed);
 					}
@@ -215,6 +292,7 @@ async function handleParse(request: WorkerRequest) {
 					markdownParts.join('\n\n'),
 					textParts.join('\n\n'),
 					pagesDetail,
+					pageGraph,
 					pageErrors,
 				);
 				post({ type: 'result', id, summary });
@@ -228,6 +306,7 @@ async function handleParse(request: WorkerRequest) {
 		const ms = Math.round(performance.now() - started);
 
 		const pagesDetail = result.pages.map(summarizePage);
+		const pageGraph = result.pages.map(buildPageGraphPage);
 		const text = result.pages
 			.map((page) => page.text.trim())
 			.filter(Boolean)
@@ -240,6 +319,7 @@ async function handleParse(request: WorkerRequest) {
 			result.text,
 			text,
 			pagesDetail,
+			pageGraph,
 			result.pageErrors,
 		);
 

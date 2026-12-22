@@ -34,13 +34,7 @@
 		type ThemeMode,
 	} from '@astryx-svelte/core';
 
-	import {
-		consumeIncomingAndroidFile,
-		copyTextToClipboard,
-		isAndroidDevice,
-		saveExportFile,
-		setAndroidBackIntercept,
-	} from './lib/android-bridge';
+	import { getPlatform } from './runtime/platform';
 	import type { ParseSummary } from './lib/protocol';
 	import { parseInWorker } from './lib/worker-client';
 	import InvoiceBuilder from './lib/InvoiceBuilder.svelte';
@@ -115,7 +109,8 @@
 		}
 	}
 
-	const androidMode = isAndroidDevice();
+	const platform = getPlatform();
+	const androidMode = platform.isAndroid;
 	let file = $state<File | null>(null);
 	let tier = $state<ModelTier>(androidMode ? 'latin' : 'full');
 	let layout = $state(!androidMode);
@@ -152,18 +147,6 @@
 		}
 	}
 
-	function handleIncomingAndroidFile() {
-		try {
-			const incoming = consumeIncomingAndroidFile();
-			if (!incoming) return;
-			page = 'parse';
-			onFiles(incoming);
-			void runParse();
-		} catch (cause) {
-			error = cause instanceof Error ? cause.message : String(cause);
-		}
-	}
-
 	function onAndroidBack() {
 		if (page === 'invoice') {
 			page = 'parse';
@@ -171,18 +154,26 @@
 	}
 
 	$effect(() => {
-		setAndroidBackIntercept(page === 'invoice');
+		platform.setBackIntercept(page === 'invoice');
 	});
 
 	onMount(() => {
-		handleIncomingAndroidFile();
+		const stopIncoming = platform.subscribeIncomingFiles(
+			(incoming) => {
+				page = 'parse';
+				onFiles(incoming);
+				void runParse();
+			},
+			(cause) => {
+				error = cause instanceof Error ? cause.message : String(cause);
+			},
+		);
+		const stopBack = platform.subscribeBack(onAndroidBack);
 
-		window.addEventListener('ownlyst:open-file', handleIncomingAndroidFile);
-		window.addEventListener('ownlyst:back', onAndroidBack);
 		return () => {
-			setAndroidBackIntercept(false);
-			window.removeEventListener('ownlyst:open-file', handleIncomingAndroidFile);
-			window.removeEventListener('ownlyst:back', onAndroidBack);
+			platform.setBackIntercept(false);
+			stopIncoming();
+			stopBack();
 		};
 	});
 
@@ -227,7 +218,7 @@
 		const text =
 			view === 'markdown' ? result.markdown : view === 'json' ? result.json : result.text;
 		try {
-			await copyTextToClipboard(text);
+			await platform.copyText(text);
 			copied = true;
 			setTimeout(() => (copied = false), 2000);
 		} catch {
@@ -243,7 +234,11 @@
 		const type =
 			view === 'markdown' ? 'text/markdown' : view === 'json' ? 'application/json' : 'text/plain';
 		try {
-			const { location } = saveExportFile(`${baseName}.${extension}`, type, text);
+			const { location } = platform.saveFile({
+				name: `${baseName}.${extension}`,
+				mimeType: type,
+				data: text,
+			});
 			savedNotice = location;
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
